@@ -17,7 +17,8 @@ function parseConfig(text) {
   var result = {
     enabled: true,
     pinLength: DEFAULT_PIN_LENGTH,
-    autoSubmit: true
+    autoSubmit: true,
+    lockOnBoot: false
   }
 
   var raw = String(text || "").trim()
@@ -29,6 +30,7 @@ function parseConfig(text) {
       if (typeof parsed.enabled === "boolean") result.enabled = parsed.enabled
       if (parsed.pinLength !== undefined) result.pinLength = clampLength(parsed.pinLength)
       if (typeof parsed.autoSubmit === "boolean") result.autoSubmit = parsed.autoSubmit
+      if (typeof parsed.lockOnBoot === "boolean") result.lockOnBoot = parsed.lockOnBoot
     }
   } catch (e) {
     // Keep safe defaults on malformed config.

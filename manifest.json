@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.dungeonkim.pin-lock",
   "name": "PIN Lock Screen",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Kim Donggun (dungeonkim)",
   "description": "Windows Hello-style fixed-length PIN lock screen for Omarchy with auto-submit, Tab password fallback, fingerprint support, and optional TPM 2.0 + PIN LUKS2 boot setup.",
   "omarchy": {

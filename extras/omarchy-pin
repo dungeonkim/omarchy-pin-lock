@@ -26,18 +26,41 @@ root_luks_device() {
   return 1
 }
 
+current_lock_on_boot() {
+  if [[ -f $CONFIG_PATH ]] && grep -Eq '"lockOnBoot"[[:space:]]*:[[:space:]]*true' "$CONFIG_PATH"; then
+    echo "true"
+  else
+    echo "false"
+  fi
+}
+
 write_config() {
   local enabled="$1"
   local length="$2"
   local auto_submit="$3"
+  local lock_on_boot="${4:-$(current_lock_on_boot)}"
   mkdir -p "$(dirname "$CONFIG_PATH")"
   cat >"$CONFIG_PATH" <<EOF
 {
   "enabled": $enabled,
   "pinLength": $length,
-  "autoSubmit": $auto_submit
+  "autoSubmit": $auto_submit,
+  "lockOnBoot": $lock_on_boot
 }
 EOF
+}
+
+set_lock_on_boot() {
+  local lock_on_boot="$1"
+  local enabled="true" length="4" auto_submit="true"
+  if [[ -f $CONFIG_PATH ]]; then
+    grep -Eq '"enabled"[[:space:]]*:[[:space:]]*false' "$CONFIG_PATH" && enabled="false"
+    auto_submit=$(grep -Eq '"autoSubmit"[[:space:]]*:[[:space:]]*false' "$CONFIG_PATH" && echo "false" || echo "true")
+    local parsed_len
+    parsed_len=$(sed -n 's/.*"pinLength"[[:space:]]*:[[:space:]]*\([0-9]\+\).*/\1/p' "$CONFIG_PATH" | head -n1)
+    [[ -n $parsed_len ]] && length="$parsed_len"
+  fi
+  write_config "$enabled" "$length" "$auto_submit" "$lock_on_boot"
 }
 
 refresh_shell_lock() {
@@ -107,7 +130,37 @@ cmd_boot_enroll() {
     --tpm2-with-pin=yes \
     "$dev"
 
-  green "부팅 TPM2 + PIN 등록 완료! 다음 부팅부터 PIN만으로 디스크가 해제됩니다."
+  set_lock_on_boot false
+  green "부팅 TPM2 + PIN 등록 완료! 다음 부팅부터 텍스트 모드에서 PIN 1회 입력으로 디스크가 해제됩니다."
+}
+
+cmd_boot_auto() {
+  local dev
+  if ! dev=$(root_luks_device); then
+    red "LUKS2 루트 디스크를 찾을 수 없습니다."
+    exit 1
+  fi
+
+  if [[ ! -e /dev/tpmrm0 ]]; then
+    red "TPM 2.0 장치(/dev/tpmrm0)를 찾을 수 없습니다."
+    exit 1
+  fi
+
+  bold "=== 부팅 디스크 TPM2 자동 해제 + 부팅 시 PIN 잠금화면 설정 ==="
+  echo "대상 디스크: $dev"
+  echo "1) 기존 디스크 암호를 한 번 입력해 TPM2 자동 해제를 등록합니다."
+  echo "2) 부팅 후 텍스트 모드 입력 없이 바로 PIN 잠금화면(절전 복귀 화면)이 표시됩니다."
+  echo
+
+  sudo systemd-cryptenroll \
+    --wipe-slot=tpm2 \
+    --tpm2-device=auto \
+    --tpm2-pcrs=7 \
+    "$dev"
+
+  set_lock_on_boot true
+  refresh_shell_lock
+  green "설정 완료! 다음 부팅부터 디스크는 자동 해제되고 바로 PIN 잠금화면이 나타납니다."
 }
 
 cmd_boot_remove() {
@@ -116,8 +169,10 @@ cmd_boot_remove() {
     red "LUKS2 루트 디스크를 찾을 수 없습니다."
     exit 1
   fi
-  bold "=== 부팅 TPM2 + PIN 해제 ==="
+  bold "=== 부팅 TPM2 해제 ==="
   sudo systemd-cryptenroll --wipe-slot=tpm2 "$dev"
+  set_lock_on_boot false
+  refresh_shell_lock
   green "TPM2 슬롯을 제거했습니다. 다음 부팅부터 기존 디스크 암호를 사용합니다."
 }
 
@@ -140,14 +195,25 @@ cmd_setup() {
   echo
   cmd_set true
   echo
-  local ans
-  read -rp "부팅 시 디스크 암호도 TPM2 + PIN으로 대체할까요? [Y/n]: " ans
-  if [[ -z $ans || $ans =~ ^[Yy]$ ]]; then
-    echo
-    cmd_boot_enroll
-  else
-    yellow "부팅 TPM2 + PIN 등록은 건너뛰었습니다. 나중에 'omarchy-pin boot-enroll'로 언제든 등록할 수 있습니다."
-  fi
+  echo "부팅 시 동작을 선택하세요:"
+  echo "  1) 부팅 즉시 PIN 잠금화면 표시 (TPM2 디스크 자동 해제 + 절전 복귀와 동일한 PIN 화면) [추천]"
+  echo "  2) 텍스트 모드에서 부팅 PIN 1회 입력 후 바로 데스크톱 진입"
+  echo "  3) 건너뛰기 (기존 디스크 암호 유지)"
+  local choice
+  read -rp "선택 [1/2/3] (기본값 1): " choice
+  case "${choice:-1}" in
+    1)
+      echo
+      cmd_boot_auto
+      ;;
+    2)
+      echo
+      cmd_boot_enroll
+      ;;
+    *)
+      yellow "부팅 TPM2 설정은 건너뛰었습니다. 나중에 'omarchy-pin boot-auto' 또는 'omarchy-pin boot-enroll'로 설정할 수 있습니다."
+      ;;
+  esac
   echo
   green "모든 설정이 완료되었습니다!"
   echo "  • 잠금화면 미리보기: omarchy-pin preview (ESC/클릭으로 닫기, Tab으로 모드 전환)"
@@ -178,7 +244,7 @@ cmd_status() {
   echo
   echo "Omarchy Shell Lock 상태:"
   if command -v jq >/dev/null 2>&1; then
-    omarchy-shell lock status 2>/dev/null | jq '{passwordPam, pinPam, pinEnrolled, pinAvailable, pinLength, pinAutoSubmit, authMode}' || true
+    omarchy-shell lock status 2>/dev/null | jq '{passwordPam, pinPam, pinEnrolled, pinAvailable, pinLength, pinAutoSubmit, lockOnBoot, authMode}' || true
   else
     omarchy-shell lock status 2>/dev/null || true
   fi
@@ -210,8 +276,9 @@ Commands:
   set-manual    잠금화면 PIN 설정 또는 변경 (Enter 제출)
   remove        잠금화면 PIN 제거 (암호 모드로 복귀)
   unlock        PIN 오입력 잠금 해제
-  boot-enroll   부팅 LUKS2 TPM2 + PIN 등록/변경
-  boot-remove   부팅 LUKS2 TPM2 + PIN 제거
+  boot-auto     부팅 시 TPM2 자동 해제 + PIN 잠금화면(절전 복귀 화면) 바로 표시
+  boot-enroll   부팅 LUKS2 TPM2 + PIN 등록/변경 (텍스트 모드 1회 입력)
+  boot-remove   부팅 LUKS2 TPM2 해제
   status        현재 PIN 및 플러그인 상태 확인
   preview       잠금화면 PIN UI 미리보기
 USAGE
@@ -223,6 +290,7 @@ case "${1:-}" in
   set-manual)  cmd_set false ;;
   remove)      cmd_remove ;;
   unlock)      cmd_unlock ;;
+  boot-auto)   cmd_boot_auto ;;
   boot-enroll) cmd_boot_enroll ;;
   boot-remove) cmd_boot_remove ;;
   status)      cmd_status ;;

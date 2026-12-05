@@ -37,6 +37,8 @@ Item {
   property bool pinConfigEnabled: true
   property int pinLength: PinModel.DEFAULT_PIN_LENGTH
   property bool pinAutoSubmit: true
+  property bool pinLockOnBoot: false
+  property bool bootLockAttempted: false
   property string authMode: "password"
   property bool pinLockedOut: false
   property int failedPinAttempts: 0
@@ -168,7 +170,17 @@ Item {
     pinConfigEnabled = cfg.enabled
     pinLength = cfg.pinLength
     pinAutoSubmit = cfg.autoSubmit
+    pinLockOnBoot = cfg.lockOnBoot
     syncAuthModeWithAvailability()
+    maybeLockOnBoot()
+  }
+
+  function maybeLockOnBoot() {
+    if (bootLockAttempted || !pinLockOnBoot || !passwordPamConfigured || currentlyLocked()) return
+    if (!bootLockProc.running) {
+      bootLockAttempted = true
+      bootLockProc.running = true
+    }
   }
 
   function syncAuthModeWithAvailability() {
@@ -846,6 +858,17 @@ Item {
     }
   }
 
+  Process {
+    id: bootLockProc
+    command: ["bash", "-c", "dir=\"${XDG_RUNTIME_DIR:-/tmp}\"; marker=\"$dir/omarchy-pin-boot-locked\"; [[ ! -e $marker ]] && : > \"$marker\""]
+    onExited: function(exitCode) {
+      if (exitCode === 0 && !root.currentlyLocked() && root.passwordPamConfigured) {
+        root.logEvent("lock-on-boot")
+        root.beginLock()
+      }
+    }
+  }
+
   Timer {
     id: fingerprintRecheckTimer
     interval: FingerprintModel.ERROR_RETRY_BASE_MS
@@ -992,6 +1015,7 @@ Item {
     strandedLockResolved = false
     strandedLockRetryTimer.rearm()
     checkStrandedLock()
+    maybeLockOnBoot()
   }
 
   Component.onCompleted: {
@@ -1030,6 +1054,7 @@ Item {
         pinAvailable: root.pinAvailable,
         pinLength: root.pinLength,
         pinAutoSubmit: root.pinAutoSubmit,
+        lockOnBoot: root.pinLockOnBoot,
         authMode: root.authMode,
         fingerprint: root.fingerprintConfigured,
         fingerprintUnavailable: root.fingerprintUnavailable,

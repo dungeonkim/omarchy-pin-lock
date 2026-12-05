@@ -12,7 +12,7 @@ A Windows Hello-style fixed-length **PIN lock screen plugin** for [Omarchy](http
 - **Update-safe PAM architecture**: Uses a dedicated `/etc/pam.d/omarchy-lock-pin` service and leaves `/etc/pam.d/omarchy-lock-password` untouched so `omarchy update` never breaks your setup.
 - **Safe by default**: If no PIN is enrolled or PAM is not configured, the lock screen automatically starts in standard password mode — you can never be locked out.
 - **Native Omarchy theme & i18n**: Matches `Commons.Color.lock.*`, wallpaper blur, video wallpaper posters, fingerprint indicators, and live language switching (`en`, `ko`).
-- **Optional TPM 2.0 + PIN at boot**: Includes drop-in setup for `systemd` + `sd-encrypt` + `systemd-cryptenroll --tpm2-with-pin=yes` so LUKS2 full-disk encryption also unlocks with a PIN at boot (while keeping your full passphrase as emergency recovery).
+- **Optional TPM 2.0 boot unlock**: Includes drop-in setup for `systemd` + `sd-encrypt` + `systemd-cryptenroll` so LUKS2 full-disk encryption can either auto-unlock into the PIN lock screen on boot (`omarchy-pin boot-auto`) or prompt for a TPM2-backed PIN once in text mode (`omarchy-pin boot-enroll`), while keeping your full passphrase as emergency recovery.
 
 ## Requirements
 
@@ -44,7 +44,9 @@ omarchy-pin setup
 
 This guides you through:
 1. Setting your 4–12 digit lock-screen PIN (the UI box count automatically matches your PIN length).
-2. *(Optional)* Enrolling a TPM 2.0 + PIN slot on your LUKS2 root disk for PIN-only boot unlock.
+2. *(Optional)* Configuring boot behavior:
+   - **Auto-unlock + Lock-on-boot (`boot-auto`, recommended)**: Unlocks LUKS2 via TPM 2.0 automatically and immediately shows the PIN lock screen on boot (identical to waking from suspend).
+   - **Boot TPM2 + PIN (`boot-enroll`)**: Prompts for your PIN once in text mode at LUKS2 unlock, then boots straight to the desktop.
 
 ## Usage (`omarchy-pin`)
 
@@ -56,7 +58,8 @@ omarchy-pin preview      # Live preview of the PIN lock screen (Tab: switch mode
 omarchy-pin status       # Show plugin, PAM, PIN enrollment, and TPM2 status
 omarchy-pin unlock       # Clear pam_pinlock rate-limit / lockout state
 omarchy-pin remove       # Remove lock-screen PIN (reverts to password mode)
-omarchy-pin boot-enroll  # Enroll or change LUKS2 TPM 2.0 + PIN
+omarchy-pin boot-auto    # TPM 2.0 auto-unlock + show PIN lock screen immediately on boot
+omarchy-pin boot-enroll  # Enroll or change LUKS2 TPM 2.0 + PIN (single text-mode prompt)
 omarchy-pin boot-remove  # Wipe TPM 2.0 slot from LUKS2 (reverts boot to full passphrase)
 ```
 
@@ -66,7 +69,8 @@ omarchy-pin boot-remove  # Wipe TPM 2.0 slot from LUKS2 (reverts boot to full pa
 {
   "enabled": true,
   "pinLength": 4,
-  "autoSubmit": true
+  "autoSubmit": true,
+  "lockOnBoot": false
 }
 ```
 
