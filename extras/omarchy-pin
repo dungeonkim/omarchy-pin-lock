@@ -1,0 +1,236 @@
+#!/bin/bash
+# omarchy-pin — Manage Windows Hello-style PIN for Omarchy lock screen & TPM2 LUKS boot
+
+set -euo pipefail
+
+CONFIG_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/pinlock.json"
+PIN_FILE="$HOME/.pinlock/$USER.pin"
+
+green() { printf '\e[32m%s\e[0m\n' "$*"; }
+yellow() { printf '\e[33m%s\e[0m\n' "$*"; }
+red() { printf '\e[31m%s\e[0m\n' "$*" >&2; }
+bold() { printf '\e[1m%s\e[0m\n' "$*"; }
+
+root_luks_device() {
+  local dev
+  dev=$(lsblk -pnro PKNAME /dev/mapper/root 2>/dev/null | head -n1 || true)
+  if [[ -b $dev ]]; then
+    echo "$dev"
+    return 0
+  fi
+  dev=$(lsblk -pnro NAME,FSTYPE | awk '$2=="crypto_LUKS" {print $1; exit}')
+  if [[ -b $dev ]]; then
+    echo "$dev"
+    return 0
+  fi
+  return 1
+}
+
+write_config() {
+  local enabled="$1"
+  local length="$2"
+  local auto_submit="$3"
+  mkdir -p "$(dirname "$CONFIG_PATH")"
+  cat >"$CONFIG_PATH" <<EOF
+{
+  "enabled": $enabled,
+  "pinLength": $length,
+  "autoSubmit": $auto_submit
+}
+EOF
+}
+
+refresh_shell_lock() {
+  omarchy-shell lock refresh >/dev/null 2>&1 || true
+}
+
+cmd_set() {
+  local auto_submit="${1:-true}"
+  local pin="" pin2=""
+
+  bold "=== 잠금화면 PIN 설정 ==="
+  echo "숫자 4~12자리 PIN을 입력하세요. (입력한 자릿수에 맞춰 잠금화면이 자동으로 맞춰집니다)"
+  echo
+
+  while true; do
+    read -rsp "새 PIN 입력 (숫자 4~12자리): " pin
+    echo
+    if [[ ! $pin =~ ^[0-9]{4,12}$ ]]; then
+      red "PIN은 숫자 4~12자리여야 합니다."
+      continue
+    fi
+    read -rsp "PIN 다시 입력: " pin2
+    echo
+    if [[ $pin != "$pin2" ]]; then
+      red "PIN이 일치하지 않습니다. 다시 시도해 주세요."
+      continue
+    fi
+    break
+  done
+
+  local pin_len=${#pin}
+  if ! printf '%s\n%s\n' "$pin" "$pin" | pinlockctl set "$USER" >/dev/null; then
+    unset pin pin2
+    red "pinlockctl set 실행에 실패했습니다."
+    exit 1
+  fi
+  unset pin pin2
+
+  write_config true "$pin_len" "$auto_submit"
+  green "잠금화면 PIN 설정 완료! (${pin_len}자리, 자동 제출: ${auto_submit})"
+  refresh_shell_lock
+}
+
+cmd_boot_enroll() {
+  local dev
+  if ! dev=$(root_luks_device); then
+    red "LUKS2 루트 디스크를 찾을 수 없습니다."
+    exit 1
+  fi
+
+  if [[ ! -e /dev/tpmrm0 ]]; then
+    red "TPM 2.0 장치(/dev/tpmrm0)를 찾을 수 없습니다."
+    exit 1
+  fi
+
+  bold "=== 부팅 디스크(LUKS2) TPM2 + PIN 등록 ==="
+  echo "대상 디스크: $dev"
+  echo "1) 먼저 기존 디스크 암호(현재 부팅 시 입력하던 비밀번호)를 한 번 입력합니다."
+  echo "2) 그 다음 부팅 시 사용할 PIN을 두 번 입력합니다."
+  echo "   (기존 암호는 비상 복구용으로 그대로 유지됩니다)"
+  echo
+
+  sudo systemd-cryptenroll \
+    --wipe-slot=tpm2 \
+    --tpm2-device=auto \
+    --tpm2-pcrs=7 \
+    --tpm2-with-pin=yes \
+    "$dev"
+
+  green "부팅 TPM2 + PIN 등록 완료! 다음 부팅부터 PIN만으로 디스크가 해제됩니다."
+}
+
+cmd_boot_remove() {
+  local dev
+  if ! dev=$(root_luks_device); then
+    red "LUKS2 루트 디스크를 찾을 수 없습니다."
+    exit 1
+  fi
+  bold "=== 부팅 TPM2 + PIN 해제 ==="
+  sudo systemd-cryptenroll --wipe-slot=tpm2 "$dev"
+  green "TPM2 슬롯을 제거했습니다. 다음 부팅부터 기존 디스크 암호를 사용합니다."
+}
+
+cmd_remove() {
+  if [[ -f $PIN_FILE ]]; then
+    pinlockctl remove "$USER"
+  fi
+  write_config false 4 true
+  green "잠금화면 PIN을 제거했습니다. (잠금화면은 기본 암호 모드로 전환됩니다)"
+  refresh_shell_lock
+}
+
+cmd_unlock() {
+  pinlockctl unlock "$USER"
+  green "PIN 입력 횟수 제한을 초기화했습니다."
+}
+
+cmd_setup() {
+  bold "Omarchy PIN 통합 설정 (잠금화면 + 부팅)"
+  echo
+  cmd_set true
+  echo
+  local ans
+  read -rp "부팅 시 디스크 암호도 TPM2 + PIN으로 대체할까요? [Y/n]: " ans
+  if [[ -z $ans || $ans =~ ^[Yy]$ ]]; then
+    echo
+    cmd_boot_enroll
+  else
+    yellow "부팅 TPM2 + PIN 등록은 건너뛰었습니다. 나중에 'omarchy-pin boot-enroll'로 언제든 등록할 수 있습니다."
+  fi
+  echo
+  green "모든 설정이 완료되었습니다!"
+  echo "  • 잠금화면 미리보기: omarchy-pin preview (ESC/클릭으로 닫기, Tab으로 모드 전환)"
+  echo "  • 바로 잠금 테스트:  omarchy system lock (Super + Ctrl + L)"
+}
+
+cmd_status() {
+  bold "=== Omarchy PIN 상태 ==="
+  echo -n "잠금화면 PIN 등록: "
+  if [[ -r $PIN_FILE ]]; then
+    green "등록됨 ($PIN_FILE)"
+  else
+    yellow "미등록 (기본 암호 모드로 동작)"
+  fi
+
+  echo -n "PAM 설정 (/etc/pam.d/omarchy-lock-pin): "
+  if [[ -f /etc/pam.d/omarchy-lock-pin ]]; then
+    green "정상"
+  else
+    red "없음"
+  fi
+
+  if [[ -f $CONFIG_PATH ]]; then
+    echo "설정 파일 ($CONFIG_PATH):"
+    cat "$CONFIG_PATH"
+  fi
+
+  echo
+  echo "Omarchy Shell Lock 상태:"
+  if command -v jq >/dev/null 2>&1; then
+    omarchy-shell lock status 2>/dev/null | jq '{passwordPam, pinPam, pinEnrolled, pinAvailable, pinLength, pinAutoSubmit, authMode}' || true
+  else
+    omarchy-shell lock status 2>/dev/null || true
+  fi
+
+  local dev
+  if dev=$(root_luks_device); then
+    echo
+    echo "부팅 디스크 ($dev) TPM2 등록 여부:"
+    if systemd-cryptenroll "$dev" 2>/dev/null | grep -q tpm2; then
+      systemd-cryptenroll "$dev" 2>/dev/null
+    else
+      yellow "확인하려면 'sudo systemd-cryptenroll $dev'를 실행하세요."
+    fi
+  fi
+}
+
+cmd_preview() {
+  echo "잠금화면 미리보기를 엽니다. (Tab: PIN/암호 전환, ESC 또는 클릭: 닫기)"
+  omarchy-shell lock preview >/dev/null
+}
+
+usage() {
+  cat <<'USAGE'
+Usage: omarchy-pin <command>
+
+Commands:
+  setup         잠금화면 PIN + 부팅 TPM2 PIN 통합 설정 (대화형)
+  set           잠금화면 PIN 설정 또는 변경 (자동 제출)
+  set-manual    잠금화면 PIN 설정 또는 변경 (Enter 제출)
+  remove        잠금화면 PIN 제거 (암호 모드로 복귀)
+  unlock        PIN 오입력 잠금 해제
+  boot-enroll   부팅 LUKS2 TPM2 + PIN 등록/변경
+  boot-remove   부팅 LUKS2 TPM2 + PIN 제거
+  status        현재 PIN 및 플러그인 상태 확인
+  preview       잠금화면 PIN UI 미리보기
+USAGE
+}
+
+case "${1:-}" in
+  setup)       cmd_setup ;;
+  set)         cmd_set true ;;
+  set-manual)  cmd_set false ;;
+  remove)      cmd_remove ;;
+  unlock)      cmd_unlock ;;
+  boot-enroll) cmd_boot_enroll ;;
+  boot-remove) cmd_boot_remove ;;
+  status)      cmd_status ;;
+  preview)     cmd_preview ;;
+  -h|--help|"") usage ;;
+  *)
+    red "알 수 없는 명령: $1"
+    usage
+    exit 1
+    ;;
+esac

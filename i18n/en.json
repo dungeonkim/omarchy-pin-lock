@@ -1,0 +1,9 @@
+{
+  "pin.placeholder": "Enter PIN",
+  "pin.checking": "Verifying...",
+  "pin.failed": "Wrong PIN (%1)",
+  "pin.lockedOut": "Too many wrong PINs — enter password",
+  "pin.switchToPassword": "Tab · Use password",
+  "pin.switchToPin": "Tab · Use PIN",
+  "pin.pressEnter": "Press Enter to unlock"
+}

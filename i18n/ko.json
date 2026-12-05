@@ -1,0 +1,9 @@
+{
+  "pin.placeholder": "PIN 입력",
+  "pin.checking": "확인 중...",
+  "pin.failed": "PIN이 일치하지 않습니다 (%1)",
+  "pin.lockedOut": "PIN 입력 횟수 초과 — 암호를 입력하세요",
+  "pin.switchToPassword": "Tab · 암호로 전환",
+  "pin.switchToPin": "Tab · PIN으로 전환",
+  "pin.pressEnter": "Enter로 잠금 해제"
+}
