@@ -28,6 +28,9 @@ Item {
 
   property bool lockRequested: false
   property bool pendingSessionLock: false
+  property bool preparingForSleep: false
+  property double sleepPreparedAtMs: 0
+  property bool unlocking: false
   property bool authenticatingPassword: false
   property bool authenticatingPin: false
   property bool fingerprintAuthenticating: false
@@ -221,7 +224,7 @@ Item {
   }
 
   function toggleAuthMode() {
-    if (authenticatingPin || authenticatingPassword) return
+    if (authenticatingPin || authenticatingPassword || unlocking) return
     if (authMode === "pin") {
       authMode = "password"
       enteredPin = ""
@@ -276,6 +279,8 @@ Item {
     pinLockedOut = false
     authenticatingPassword = false
     authenticatingPin = false
+    unlocking = false
+    unlockAnimationTimer.stop()
     fingerprintAuthenticating = false
     fingerprintUnreachedStreak = 0
     fingerprintAttemptFastError = false
@@ -317,11 +322,25 @@ Item {
     return true
   }
 
+  function beginUnlock() {
+    if (!root.currentlyLocked() || root.unlocking) return
+
+    root.unlocking = true
+    idleBlankTimer.stop()
+    if (fingerprintPam.active) fingerprintPam.abort()
+    logEvent("unlocking")
+    unlockAnimationTimer.restart()
+  }
+
   function finishUnlock() {
     if (!root.currentlyLocked()) return
 
+    unlockAnimationTimer.stop()
+    unlocking = false
     lockRequested = false
     pendingSessionLock = false
+    preparingForSleep = false
+    sleepHideResetTimer.stop()
     sessionLockStabilizeTimer.stop()
     pendingSessionLockTimer.stop()
     resetAuthenticationState()
@@ -338,8 +357,12 @@ Item {
   }
 
   function runWake() {
+    if (preparingForSleep && (Date.now() - sleepPreparedAtMs) > 2000) {
+      preparingForSleep = false
+      sleepHideResetTimer.stop()
+    }
     if (!wakeProcess.running) wakeProcess.running = true
-    if (lockRequested) armBlankTimer()
+    if (lockRequested && !unlocking) armBlankTimer()
     resumeFingerprint()
     nudgeFingerprint()
   }
@@ -424,7 +447,7 @@ Item {
 
   function submitPassword(value) {
     var password = String(value || "")
-    if (!lockRequested || authenticatingPassword || authenticatingPin || password.length === 0) return
+    if (!lockRequested || unlocking || authenticatingPassword || authenticatingPin || password.length === 0) return
 
     runWake()
     pendingPassword = password
@@ -457,7 +480,7 @@ Item {
 
   function submitPin(value) {
     var pin = String(value || "")
-    if (!lockRequested || authenticatingPin || authenticatingPassword || pin.length === 0) return
+    if (!lockRequested || unlocking || authenticatingPin || authenticatingPassword || pin.length === 0) return
     if (!pinAvailable || pinLockedOut) {
       authMode = "password"
       return
@@ -560,7 +583,7 @@ Item {
   function handleFingerprintFinished(result) {
     if (result === PamResult.Success && lockRequested) {
       if (fingerprintUnreachedStreak > 0) logEvent("fingerprint-recovered: streak=" + fingerprintUnreachedStreak)
-      finishUnlock()
+      beginUnlock()
     } else {
       settleFingerprintAttempt(result === PamResult.Error)
     }
@@ -622,7 +645,10 @@ Item {
         authenticatingPin: root.authenticatingPin
         failureMessage: root.failureMessage
         failedAttempts: root.failedAttempts
-        inputEnabled: root.lockRequested
+        failedPinAttempts: root.failedPinAttempts
+        inputEnabled: root.lockRequested && !root.unlocking && !root.preparingForSleep
+        hidePrompt: root.preparingForSleep
+        unlocking: root.unlocking
         loadBackground: root.locked
         passwordText: root.enteredPassword
         authMode: root.authMode
@@ -666,7 +692,10 @@ Item {
       authenticatingPin: false
       failureMessage: ""
       failedAttempts: 0
+      failedPinAttempts: 0
       inputEnabled: false
+      hidePrompt: !root.previewVisible
+      unlocking: false
       loadBackground: root.previewVisible
       passwordText: ""
       authMode: root.previewAuthMode
@@ -710,7 +739,7 @@ Item {
       root.pendingPassword = ""
 
       if (!root.lockRequested) return
-      if (result === PamResult.Success) root.finishUnlock()
+      if (result === PamResult.Success) root.beginUnlock()
       else root.handlePasswordFailure()
     }
 
@@ -732,7 +761,7 @@ Item {
       root.pendingPin = ""
 
       if (!root.lockRequested) return
-      if (result === PamResult.Success) root.finishUnlock()
+      if (result === PamResult.Success) root.beginUnlock()
       else root.handlePinFailure()
     }
 
@@ -913,6 +942,46 @@ Item {
         root.logEvent("lock-on-boot-confirmed")
       } else if (!bootLockRetryTimer.running) {
         bootLockRetryTimer.start()
+      }
+    }
+  }
+
+  Timer {
+    id: unlockAnimationTimer
+    interval: 220
+    repeat: false
+    onTriggered: root.finishUnlock()
+  }
+
+  Timer {
+    id: sleepHideResetTimer
+    interval: 15000
+    repeat: false
+    onTriggered: {
+      if (root.preparingForSleep) {
+        root.preparingForSleep = false
+        root.logEvent("sleep-prepare-timeout")
+      }
+    }
+  }
+
+  Process {
+    id: sleepMonitorProc
+    running: true
+    command: ["dbus-monitor", "--system", "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        var trimmed = String(line || "").trim()
+        if (trimmed === "boolean true") {
+          root.preparingForSleep = true
+          root.sleepPreparedAtMs = Date.now()
+          sleepHideResetTimer.restart()
+          root.logEvent("sleep-prepare")
+        } else if (trimmed === "boolean false") {
+          root.preparingForSleep = false
+          sleepHideResetTimer.stop()
+          root.logEvent("sleep-wake")
+        }
       }
     }
   }

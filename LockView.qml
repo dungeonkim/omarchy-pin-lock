@@ -22,7 +22,10 @@ Item {
   property bool authenticatingPin: false
   property string failureMessage: ""
   property int failedAttempts: 0
+  property int failedPinAttempts: 0
   property bool inputEnabled: true
+  property bool hidePrompt: false
+  property bool unlocking: false
   property bool loadBackground: true
   property string passwordText: ""
   property bool syncingPasswordText: false
@@ -135,12 +138,60 @@ Item {
     submitPin(submitted)
   }
 
+  property real promptOpacity: 0
+  property real promptScale: 0.92
+  property real promptOffsetY: 14
+  property real shakeOffset: 0
+
+  function playEntranceAnimation() {
+    if (hidePrompt || unlocking) return
+    unlockAnim.stop()
+    shakeAnim.stop()
+    shakeOffset = 0
+    entranceAnim.restart()
+  }
+
+  function playShakeAnimation() {
+    if (hidePrompt || unlocking) return
+    shakeAnim.restart()
+  }
+
   onPasswordTextChanged: syncPasswordText()
   onInputEnabledChanged: {
     if (inputEnabled) Qt.callLater(forceActiveInputFocus)
   }
+  onHidePromptChanged: {
+    if (hidePrompt) {
+      entranceAnim.stop()
+      shakeAnim.stop()
+      promptOpacity = 0
+      promptScale = 0.92
+      promptOffsetY = 14
+      shakeOffset = 0
+    } else if (!unlocking) {
+      playEntranceAnimation()
+      if (inputEnabled) Qt.callLater(forceActiveInputFocus)
+    }
+  }
+  onUnlockingChanged: {
+    if (unlocking) {
+      entranceAnim.stop()
+      shakeAnim.stop()
+      shakeOffset = 0
+      unlockAnim.restart()
+    } else if (!hidePrompt) {
+      playEntranceAnimation()
+    }
+  }
+  onFailedPinAttemptsChanged: {
+    if (failedPinAttempts > 0) playShakeAnimation()
+  }
+  onFailedAttemptsChanged: {
+    if (failedAttempts > 0) playShakeAnimation()
+  }
   onAuthModeChanged: {
     pinAutoSubmitTimer.stop()
+    if (!hidePrompt && !unlocking) playEntranceAnimation()
     if (inputEnabled) Qt.callLater(forceActiveInputFocus)
   }
   onIsPinModeChanged: {
@@ -157,7 +208,65 @@ Item {
   Window.onActiveFocusItemChanged: Qt.callLater(restoreInputFocus)
   Component.onCompleted: {
     syncPasswordText()
+    if (!hidePrompt) playEntranceAnimation()
     if (inputEnabled) Qt.callLater(forceActiveInputFocus)
+  }
+
+  ParallelAnimation {
+    id: entranceAnim
+    NumberAnimation {
+      target: root
+      property: "promptOpacity"
+      from: 0
+      to: 1
+      duration: Style.duration(220)
+      easing.type: Easing.OutCubic
+    }
+    NumberAnimation {
+      target: root
+      property: "promptScale"
+      from: 0.90
+      to: 1.0
+      duration: Style.duration(240)
+      easing.type: Easing.OutCubic
+    }
+    NumberAnimation {
+      target: root
+      property: "promptOffsetY"
+      from: 16
+      to: 0
+      duration: Style.duration(240)
+      easing.type: Easing.OutCubic
+    }
+  }
+
+  SequentialAnimation {
+    id: shakeAnim
+    NumberAnimation { target: root; property: "shakeOffset"; to: -14; duration: Style.duration(45); easing.type: Easing.InOutSine }
+    NumberAnimation { target: root; property: "shakeOffset"; to: 14; duration: Style.duration(55); easing.type: Easing.InOutSine }
+    NumberAnimation { target: root; property: "shakeOffset"; to: -10; duration: Style.duration(50); easing.type: Easing.InOutSine }
+    NumberAnimation { target: root; property: "shakeOffset"; to: 10; duration: Style.duration(50); easing.type: Easing.InOutSine }
+    NumberAnimation { target: root; property: "shakeOffset"; to: -6; duration: Style.duration(45); easing.type: Easing.InOutSine }
+    NumberAnimation { target: root; property: "shakeOffset"; to: 6; duration: Style.duration(45); easing.type: Easing.InOutSine }
+    NumberAnimation { target: root; property: "shakeOffset"; to: 0; duration: Style.duration(40); easing.type: Easing.OutCubic }
+  }
+
+  ParallelAnimation {
+    id: unlockAnim
+    NumberAnimation {
+      target: root
+      property: "promptScale"
+      to: 1.06
+      duration: Style.duration(200)
+      easing.type: Easing.OutCubic
+    }
+    NumberAnimation {
+      target: root
+      property: "promptOpacity"
+      to: 0
+      duration: Style.duration(200)
+      easing.type: Easing.OutCubic
+    }
   }
 
   Timer {
@@ -203,10 +312,10 @@ Item {
       source: wallpaper
       autoPaddingEnabled: false
       blurEnabled: root.loadBackground && wallpaper.ready
-      blur: 1.0
-      blurMax: 128
-      blurMultiplier: 1.25
-      contrast: -0.08
+      blur: 0.45
+      blurMax: 32
+      blurMultiplier: 0.75
+      contrast: -0.04
     }
 
     MouseArea {
@@ -283,8 +392,13 @@ Item {
     Item {
       id: centerAnchor
       anchors.centerIn: parent
+      anchors.horizontalCenterOffset: root.shakeOffset
+      anchors.verticalCenterOffset: root.promptOffsetY
       width: Math.max(root.fieldWidth, pinBoxRow.implicitWidth)
       height: root.fieldHeight
+      visible: !root.hidePrompt
+      opacity: root.promptOpacity
+      scale: root.promptScale
 
       // --- PIN MODE UI ---
       Row {
@@ -312,7 +426,7 @@ Item {
             radius: Style.cornerRadius
             borderSpec: root.errorState
               ? root.inputBorderSpec
-              : (activeSlot ? root.inputBorderSpec : (filled ? root.pinFilledBorderSpec : root.pinIdleBorderSpec))
+              : ((root.unlocking || activeSlot) ? root.inputBorderSpec : (filled ? root.pinFilledBorderSpec : root.pinIdleBorderSpec))
 
             // Filled PIN dot
             Text {
@@ -472,6 +586,8 @@ Item {
       anchors.topMargin: 18
       anchors.horizontalCenter: centerAnchor.horizontalCenter
       spacing: 10
+      visible: !root.hidePrompt
+      opacity: root.promptOpacity
 
       Text {
         id: pinStatusText
