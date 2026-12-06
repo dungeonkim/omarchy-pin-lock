@@ -4,6 +4,7 @@
 set -euo pipefail
 
 CONFIG_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/pinlock.json"
+TPM2_STATE_PATH="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/pinlock-tpm2.env"
 PIN_FILE="$HOME/.pinlock/$USER.pin"
 
 green() { printf '\e[32m%s\e[0m\n' "$*"; }
@@ -12,18 +13,86 @@ red() { printf '\e[31m%s\e[0m\n' "$*" >&2; }
 bold() { printf '\e[1m%s\e[0m\n' "$*"; }
 
 root_luks_device() {
-  local dev
-  dev=$(lsblk -pnro PKNAME /dev/mapper/root 2>/dev/null | head -n1 || true)
-  if [[ -b $dev ]]; then
-    echo "$dev"
-    return 0
+  local root_src dev uuid
+  root_src=$(findmnt -nvo SOURCE / 2>/dev/null | sed 's/\[.*\]$//' || true)
+  [[ -b $root_src ]] || return 1
+
+  # Verify the running root mount is backed by dm-crypt.
+  if ! lsblk -pnrso TYPE "$root_src" 2>/dev/null | grep -qx 'crypt'; then
+    return 1
   fi
-  dev=$(lsblk -pnro NAME,FSTYPE | awk '$2=="crypto_LUKS" {print $1; exit}')
-  if [[ -b $dev ]]; then
-    echo "$dev"
-    return 0
+
+  # Resolve only the crypto_LUKS backing device in the running root's ancestry.
+  dev=$(lsblk -pnrso NAME,FSTYPE "$root_src" 2>/dev/null | awk '$2=="crypto_LUKS" {print $1; exit}')
+  [[ -b $dev ]] || return 1
+
+  uuid=$(lsblk -dno UUID "$dev" 2>/dev/null || true)
+  [[ -n $uuid ]] || return 1
+
+  echo "$dev"
+}
+
+list_tpm2_slots() {
+  local dev="$1"
+  sudo systemd-cryptenroll "$dev" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $2 == "tpm2" {print $1}'
+}
+
+read_owned_tpm2_slot() {
+  local expected_uuid="$1"
+  [[ -f $TPM2_STATE_PATH ]] || return 1
+
+  local stored_uuid stored_slot
+  stored_uuid=$(awk -F= '$1=="LUKS_UUID" {print $2; exit}' "$TPM2_STATE_PATH" 2>/dev/null || true)
+  stored_slot=$(awk -F= '$1=="TPM2_SLOT" {print $2; exit}' "$TPM2_STATE_PATH" 2>/dev/null || true)
+
+  [[ -n $stored_uuid && $stored_uuid == "$expected_uuid" && $stored_slot =~ ^[0-9]+$ ]] || return 1
+  echo "$stored_slot"
+}
+
+write_owned_tpm2_slot() {
+  local uuid="$1"
+  local slot="$2"
+  mkdir -p "$(dirname "$TPM2_STATE_PATH")"
+  (
+    umask 077
+    printf 'LUKS_UUID=%s\nTPM2_SLOT=%s\n' "$uuid" "$slot" >"$TPM2_STATE_PATH"
+  )
+}
+
+enroll_owned_tpm2_slot() {
+  local dev="$1"
+  local with_pin="$2"
+  local uuid old_slot before_slots after_slots new_slot
+
+  uuid=$(lsblk -dno UUID "$dev" 2>/dev/null || true)
+  if [[ -z $uuid ]]; then
+    red "루트 LUKS 장치($dev)의 UUID를 확인할 수 없습니다."
+    exit 1
   fi
-  return 1
+
+  old_slot=$(read_owned_tpm2_slot "$uuid" || true)
+  before_slots=$(list_tpm2_slots "$dev" || true)
+
+  local enroll_args=(--tpm2-device=auto --tpm2-pcrs=7)
+  if [[ $with_pin == "yes" ]]; then
+    enroll_args+=(--tpm2-with-pin=yes)
+  fi
+
+  # Enroll a new TPM2 slot without wiping unrelated TPM2 enrollments.
+  sudo systemd-cryptenroll "${enroll_args[@]}" "$dev"
+
+  after_slots=$(list_tpm2_slots "$dev" || true)
+  new_slot=$(comm -13 <(printf '%s\n' "$before_slots" | sort -u) <(printf '%s\n' "$after_slots" | sort -u) | awk 'NF {print; exit}')
+
+  if [[ $new_slot =~ ^[0-9]+$ ]]; then
+    write_owned_tpm2_slot "$uuid" "$new_slot"
+    # Replace only the previous TPM2 slot owned by this plugin.
+    if [[ -n $old_slot && $old_slot != "$new_slot" ]] && printf '%s\n' "$after_slots" | grep -qx "$old_slot"; then
+      sudo systemd-cryptenroll --wipe-slot="$old_slot" "$dev" || true
+    fi
+  else
+    yellow "새로 생성된 TPM2 슬롯 번호를 식별하지 못해 기존 슬롯 정리를 건너뛰었습니다."
+  fi
 }
 
 current_lock_on_boot() {
@@ -123,12 +192,7 @@ cmd_boot_enroll() {
   echo "   (기존 암호는 비상 복구용으로 그대로 유지됩니다)"
   echo
 
-  sudo systemd-cryptenroll \
-    --wipe-slot=tpm2 \
-    --tpm2-device=auto \
-    --tpm2-pcrs=7 \
-    --tpm2-with-pin=yes \
-    "$dev"
+  enroll_owned_tpm2_slot "$dev" yes
 
   set_lock_on_boot false
   green "부팅 TPM2 + PIN 등록 완료! 다음 부팅부터 텍스트 모드에서 PIN 1회 입력으로 디스크가 해제됩니다."
@@ -152,11 +216,7 @@ cmd_boot_auto() {
   echo "2) 부팅 후 텍스트 모드 입력 없이 바로 PIN 잠금화면(절전 복귀 화면)이 표시됩니다."
   echo
 
-  sudo systemd-cryptenroll \
-    --wipe-slot=tpm2 \
-    --tpm2-device=auto \
-    --tpm2-pcrs=7 \
-    "$dev"
+  enroll_owned_tpm2_slot "$dev" no
 
   set_lock_on_boot true
   refresh_shell_lock
@@ -164,16 +224,32 @@ cmd_boot_auto() {
 }
 
 cmd_boot_remove() {
-  local dev
+  local dev uuid owned_slot current_slots
   if ! dev=$(root_luks_device); then
-    red "LUKS2 루트 디스크를 찾을 수 없습니다."
+    red "검증된 LUKS2 루트 디스크를 찾을 수 없습니다."
     exit 1
   fi
+  uuid=$(lsblk -dno UUID "$dev" 2>/dev/null || true)
   bold "=== 부팅 TPM2 해제 ==="
-  sudo systemd-cryptenroll --wipe-slot=tpm2 "$dev"
+
+  if ! owned_slot=$(read_owned_tpm2_slot "$uuid"); then
+    yellow "이 플러그인이 등록한 TPM2 슬롯 기록($TPM2_STATE_PATH)이 없습니다. 다른 도구가 등록한 슬롯을 보호하기 위해 삭제하지 않습니다."
+    set_lock_on_boot false
+    refresh_shell_lock
+    return 0
+  fi
+
+  current_slots=$(list_tpm2_slots "$dev" || true)
+  if printf '%s\n' "$current_slots" | grep -qx "$owned_slot"; then
+    sudo systemd-cryptenroll --wipe-slot="$owned_slot" "$dev"
+    green "이 플러그인이 등록한 TPM2 슬롯(#${owned_slot})을 제거했습니다."
+  else
+    yellow "기록된 TPM2 슬롯(#${owned_slot})이 이미 존재하지 않습니다."
+  fi
+
+  rm -f "$TPM2_STATE_PATH"
   set_lock_on_boot false
   refresh_shell_lock
-  green "TPM2 슬롯을 제거했습니다. 다음 부팅부터 기존 디스크 암호를 사용합니다."
 }
 
 cmd_remove() {

@@ -35,9 +35,59 @@ install_pam_pinlock() {
   fi
 }
 
+BACKUP_ROOT="/var/backups/omarchy-pin-lock"
+
+backup_system_file() {
+  local src="$1"
+  local stage_dir="$2"
+  local rel="${src#/}"
+  local staged="$stage_dir/$rel"
+  local marker="$stage_dir/${rel}.existed"
+
+  mkdir -p "$(dirname "$staged")"
+  if sudo test -e "$src"; then
+    sudo cp -a "$src" "$staged"
+    : >"$marker"
+    # Keep a persistent backup of the original pre-install file if not already saved.
+    if ! sudo test -e "$BACKUP_ROOT/$rel"; then
+      sudo install -dm700 "$BACKUP_ROOT/$(dirname "$rel")"
+      sudo cp -a "$src" "$BACKUP_ROOT/$rel"
+    fi
+  fi
+}
+
+restore_system_file() {
+  local dst="$1"
+  local stage_dir="$2"
+  local rel="${dst#/}"
+  local staged="$stage_dir/$rel"
+  local marker="$stage_dir/${rel}.existed"
+
+  if [[ -f $marker ]]; then
+    sudo install -dm755 "$(dirname "$dst")"
+    sudo cp -a "$staged" "$dst"
+  else
+    sudo rm -f "$dst"
+  fi
+}
+
 configure_pam() {
   bold "[2/4] Configuring /etc/pinlock.conf and /etc/pam.d/omarchy-lock-pin..."
-  sudo install -Dm644 /dev/stdin /etc/pinlock.conf <<'EOF'
+  local stage_dir
+  stage_dir=$(mktemp -d)
+  chmod 700 "$stage_dir"
+
+  backup_system_file /etc/pinlock.conf "$stage_dir"
+  backup_system_file /etc/pam.d/omarchy-lock-pin "$stage_dir"
+
+  rollback_pam() {
+    yellow "PAM configuration failed; restoring previous files..."
+    restore_system_file /etc/pinlock.conf "$stage_dir" || true
+    restore_system_file /etc/pam.d/omarchy-lock-pin "$stage_dir" || true
+    rm -rf "$stage_dir"
+  }
+
+  if ! sudo install -Dm644 /dev/stdin /etc/pinlock.conf <<'EOF'
 # Omarchy Lock Screen PIN configuration (pam_pinlock)
 allow_user_config=no
 
@@ -60,14 +110,24 @@ log_success=yes
 log_failures=yes
 debug=no
 EOF
+  then
+    rollback_pam
+    return 1
+  fi
 
   # Uses a separate PAM service so omarchy update / omarchy-apply-lock never overwrites it.
-  sudo install -Dm644 /dev/stdin /etc/pam.d/omarchy-lock-pin <<'EOF'
+  if ! sudo install -Dm644 /dev/stdin /etc/pam.d/omarchy-lock-pin <<'EOF'
 #%PAM-1.0
 auth       required                    pam_pinlock.so
 auth       required                    pam_env.so
 account    include                     system-local-login
 EOF
+  then
+    rollback_pam
+    return 1
+  fi
+
+  rm -rf "$stage_dir"
   green "PAM configuration installed."
 }
 
@@ -89,14 +149,23 @@ EOF
 }
 
 root_luks_device() {
-  local dev
-  dev=$(lsblk -pnro PKNAME /dev/mapper/root 2>/dev/null | head -n1 || true)
-  if [[ -b $dev ]]; then
-    echo "$dev"
-    return 0
+  local root_src dev uuid
+  root_src=$(findmnt -nvo SOURCE / 2>/dev/null | sed 's/\[.*\]$//' || true)
+  [[ -b $root_src ]] || return 1
+
+  # Verify the running root mount is backed by dm-crypt.
+  if ! lsblk -pnrso TYPE "$root_src" 2>/dev/null | grep -qx 'crypt'; then
+    return 1
   fi
-  dev=$(lsblk -pnro NAME,FSTYPE | awk '$2=="crypto_LUKS" {print $1; exit}')
-  [[ -b $dev ]] && echo "$dev"
+
+  # Resolve only the crypto_LUKS backing device in the running root's ancestry.
+  dev=$(lsblk -pnrso NAME,FSTYPE "$root_src" 2>/dev/null | awk '$2=="crypto_LUKS" {print $1; exit}')
+  [[ -b $dev ]] || return 1
+
+  uuid=$(lsblk -dno UUID "$dev" 2>/dev/null || true)
+  [[ -n $uuid ]] || return 1
+
+  echo "$dev"
 }
 
 configure_tpm2_boot_optional() {
@@ -130,7 +199,22 @@ configure_tpm2_boot_optional() {
     return 0
   fi
 
-  sudo install -Dm644 /dev/stdin /etc/mkinitcpio.conf.d/zz-systemd-tpm2.conf <<'EOF'
+  local stage_dir
+  stage_dir=$(mktemp -d)
+  chmod 700 "$stage_dir"
+
+  backup_system_file /etc/mkinitcpio.conf.d/zz-systemd-tpm2.conf "$stage_dir"
+  backup_system_file /etc/limine-entry-tool.d/95-tpm2-pin.conf "$stage_dir"
+
+  rollback_boot() {
+    yellow "Boot TPM2 setup failed; restoring previous boot configuration..."
+    restore_system_file /etc/mkinitcpio.conf.d/zz-systemd-tpm2.conf "$stage_dir" || true
+    restore_system_file /etc/limine-entry-tool.d/95-tpm2-pin.conf "$stage_dir" || true
+    rm -rf "$stage_dir"
+    sudo limine-update >/dev/null 2>&1 || true
+  }
+
+  if ! sudo install -Dm644 /dev/stdin /etc/mkinitcpio.conf.d/zz-systemd-tpm2.conf <<'EOF'
 # Switch Omarchy's busybox encrypt initramfs to systemd + sd-encrypt so LUKS2
 # can unlock with TPM 2.0 + PIN at boot while preserving Omarchy's dynamic hooks.
 _pin_hooks=()
@@ -159,15 +243,29 @@ done
 HOOKS=("${_pin_hooks[@]}")
 unset _pin_hooks _pin_hook
 EOF
+  then
+    rollback_boot
+    return 1
+  fi
 
-  sudo install -Dm644 /dev/stdin /etc/limine-entry-tool.d/95-tpm2-pin.conf <<EOF
+  if ! sudo install -Dm644 /dev/stdin /etc/limine-entry-tool.d/95-tpm2-pin.conf <<EOF
 # Enable TPM 2.0 auto-discovery for LUKS2 root volume unlock (falls back to
 # standard LUKS passphrase whenever no TPM2 slot is enrolled).
 KERNEL_CMDLINE[default]+=" rd.luks.options=${uuid}=discard,no-read-workqueue,tpm2-device=auto"
 EOF
+  then
+    rollback_boot
+    return 1
+  fi
 
   echo "Rebuilding UKI with limine-update..."
-  sudo limine-update
+  if ! sudo limine-update; then
+    rollback_boot
+    red "limine-update failed; previous boot configuration has been restored."
+    return 1
+  fi
+
+  rm -rf "$stage_dir"
   green "Boot TPM2 + PIN initramfs ready."
 }
 

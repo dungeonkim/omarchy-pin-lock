@@ -38,7 +38,8 @@ Item {
   property int pinLength: PinModel.DEFAULT_PIN_LENGTH
   property bool pinAutoSubmit: true
   property bool pinLockOnBoot: false
-  property bool bootLockAttempted: false
+  property bool bootLockPending: false
+  property bool bootLockCompleted: false
   property string authMode: "password"
   property bool pinLockedOut: false
   property int failedPinAttempts: 0
@@ -176,10 +177,31 @@ Item {
   }
 
   function maybeLockOnBoot() {
-    if (bootLockAttempted || !pinLockOnBoot || !passwordPamConfigured || currentlyLocked()) return
-    if (!bootLockProc.running) {
-      bootLockAttempted = true
-      bootLockProc.running = true
+    if (bootLockCompleted || !pinLockOnBoot || !passwordPamConfigured) return
+    if (bootLockPending) {
+      attemptBootLock()
+      return
+    }
+    if (!bootLockCheckProc.running) {
+      bootLockCheckProc.running = true
+    }
+  }
+
+  function attemptBootLock() {
+    if (bootLockCompleted || !pinLockOnBoot || !passwordPamConfigured) {
+      bootLockRetryTimer.stop()
+      return
+    }
+    if (sessionLock.secure) {
+      if (!bootLockMarkProc.running) bootLockMarkProc.running = true
+      return
+    }
+    if (!bootLockRetryTimer.running) bootLockRetryTimer.start()
+    if (!currentlyLocked()) {
+      logEvent("lock-on-boot")
+      beginLock()
+    } else {
+      requestSessionLock()
     }
   }
 
@@ -555,6 +577,9 @@ Item {
         root.pendingSessionLock = false
         sessionLockStabilizeTimer.stop()
         pendingSessionLockTimer.stop()
+        if (root.bootLockPending && !root.bootLockCompleted && !bootLockMarkProc.running) {
+          bootLockMarkProc.running = true
+        }
         root.startFingerprint()
       }
     }
@@ -859,12 +884,52 @@ Item {
   }
 
   Process {
-    id: bootLockProc
-    command: ["bash", "-c", "dir=\"${XDG_RUNTIME_DIR:-/tmp}\"; marker=\"$dir/omarchy-pin-boot-locked\"; [[ ! -e $marker ]] && : > \"$marker\""]
+    id: bootLockCheckProc
+    command: ["bash", "-c", "dir=\"${XDG_RUNTIME_DIR:-/tmp/omarchy-pin-$EUID}\"; [[ -d $dir && -O $dir && ! -L $dir ]] || exit 1; [[ -f \"$dir/omarchy-pin-boot-locked\" ]]"]
     onExited: function(exitCode) {
-      if (exitCode === 0 && !root.currentlyLocked() && root.passwordPamConfigured) {
-        root.logEvent("lock-on-boot")
-        root.beginLock()
+      if (exitCode === 0) {
+        root.bootLockCompleted = true
+        root.bootLockPending = false
+        bootLockRetryTimer.stop()
+        return
+      }
+      if (exitCode === 1) {
+        root.bootLockPending = true
+        root.attemptBootLock()
+        return
+      }
+      if (!bootLockRetryTimer.running) bootLockRetryTimer.start()
+    }
+  }
+
+  Process {
+    id: bootLockMarkProc
+    command: ["bash", "-c", "dir=\"${XDG_RUNTIME_DIR:-/tmp/omarchy-pin-$EUID}\"; mkdir -m 700 -p \"$dir\" && [[ -d $dir && -O $dir && ! -L $dir ]] && : > \"$dir/omarchy-pin-boot-locked\""]
+    onExited: function(exitCode) {
+      if (exitCode === 0 && sessionLock.secure) {
+        root.bootLockCompleted = true
+        root.bootLockPending = false
+        bootLockRetryTimer.stop()
+        root.logEvent("lock-on-boot-confirmed")
+      } else if (!bootLockRetryTimer.running) {
+        bootLockRetryTimer.start()
+      }
+    }
+  }
+
+  Timer {
+    id: bootLockRetryTimer
+    interval: 1000
+    repeat: true
+    onTriggered: {
+      if (!root.pinLockOnBoot || root.bootLockCompleted) {
+        stop()
+        return
+      }
+      if (root.bootLockPending) {
+        root.attemptBootLock()
+      } else {
+        root.maybeLockOnBoot()
       }
     }
   }
